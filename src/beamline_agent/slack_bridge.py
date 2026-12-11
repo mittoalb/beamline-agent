@@ -20,6 +20,8 @@ Slack setup (once): create an app at api.slack.com/apps →
   * Install to workspace → bot token (xoxb-…); /invite the bot to a channel
 
 Config: ~/.pystream/slack_bridge.json (chmod 600 — it holds tokens)
+  Optional "slack_proxy" (or env SLACK_PROXY), e.g. "http://127.0.0.1:3128",
+  for hosts that reach Slack only through a proxy. Applies to Slack only.
 
     {
       "bot_token": "xoxb-…",          # or env SLACK_BOT_TOKEN
@@ -31,6 +33,11 @@ Config: ~/.pystream/slack_bridge.json (chmod 600 — it holds tokens)
 Usage in Slack: DM the bot, or @mention it in a channel.
   `status`           → one-shot snapshot (no LLM call, ~2 s)
   anything else      → read-only agent answer, in a thread
+
+IOC control (opt-in): list Slack member IDs in "ioc_admins" and those users
+can send `start|stop|restart <ioc>`. The bot asks for `confirm` (same user,
+same thread, within 60 s) before acting. This is parsed here, not by the
+model, so nothing the model reads can trigger it. Empty/missing = disabled.
 """
 
 from __future__ import annotations
@@ -107,6 +114,10 @@ def _load_bridge_config() -> dict:
                  f"{CONFIG_FILE} or SLACK_BOT_TOKEN/SLACK_APP_TOKEN.")
     cfg["allowed_users"] = set(cfg.get("allowed_users") or [])
     cfg["allowed_channels"] = set(cfg.get("allowed_channels") or [])
+    cfg["ioc_admins"] = set(cfg.get("ioc_admins") or [])
+    # HTTP proxy for the Slack connections ONLY (the model API must not use
+    # it). Env https_proxy is deliberately not used for that reason.
+    cfg["slack_proxy"] = os.environ.get("SLACK_PROXY") or cfg.get("slack_proxy")
     return cfg
 
 
@@ -156,11 +167,16 @@ class SlackBridge:
     def __init__(self, cfg: dict):
         from slack_bolt import App
         self.cfg = cfg
-        self.app = App(token=cfg["bot_token"])
+        from slack_sdk import WebClient
+        proxy = cfg.get("slack_proxy")
+        self.app = App(token=cfg["bot_token"],
+                       client=WebClient(token=cfg["bot_token"], proxy=proxy)
+                       if proxy else None)
         self.pool = ThreadPoolExecutor(max_workers=4)
         self.history: dict[str, list] = {}     # thread key → messages
         self.history_proto: dict[str, str] = {}
         self.lock = threading.Lock()
+        self.pending_ioc: dict = {}   # (channel, thread) → pending IOC action
         self.bot_user = self.app.client.auth_test()["user_id"]
         self.app.event("app_mention")(self._on_mention)
         self.app.event("message")(self._on_message)
@@ -200,7 +216,7 @@ class SlackBridge:
             return
         channel = event["channel"]
         thread = event.get("thread_ts") or event["ts"]
-        self.pool.submit(self._answer, channel, thread, text)
+        self.pool.submit(self._answer, channel, thread, text, event.get("user"))
 
     # ── answering ──────────────────────────────────────────────────
 
@@ -209,8 +225,10 @@ class SlackBridge:
             channel=channel, thread_ts=thread, text=text[:39000],
             unfurl_links=False)
 
-    def _answer(self, channel: str, thread: str, text: str):
+    def _answer(self, channel: str, thread: str, text: str, user=None):
         try:
+            if self._try_ioc_command(channel, thread, text, user):
+                return
             if text.lower().strip(" ?!.") in ("status", "st", "s"):
                 self._post(channel, thread, _status_snapshot_text())
                 return
@@ -221,6 +239,76 @@ class SlackBridge:
                 self._post(channel, thread, f"⚠️ {type(ex).__name__}: {ex}")
             except Exception:
                 pass
+
+    # ── IOC control (admins only, explicit confirmation) ───────────
+
+    _IOC_CMD = re.compile(r"^(start|stop|restart)\s+(\S+)$", re.I)
+    _IOC_CONFIRM_S = 60
+
+    def _tool(self, name):
+        from .chat import build_agent_config
+        cfg = build_agent_config()
+        if cfg is None:
+            return None
+        return cfg["tool_ctx"]["get_tool"](name)
+
+    def _try_ioc_command(self, channel, thread, text, user) -> bool:
+        """Handle `start|stop|restart <ioc>` and `confirm`/`cancel`.
+        Returns True when the message was consumed here."""
+        words = text.strip(" ?!.`*").lower()
+        key = (channel, thread)
+        m = self._IOC_CMD.match(text.strip(" ?!.`*"))
+        is_reply = words in ("confirm", "yes", "cancel", "no")
+        if not (m or (is_reply and key in self.pending_ioc)):
+            return False
+        if user not in self.cfg["ioc_admins"]:
+            if m:
+                self._post(channel, thread,
+                           "IOC control is not enabled for your account.")
+                return True
+            return False
+
+        if m:
+            action, name = m.group(1).lower(), m.group(2)
+            list_iocs = self._tool("list_iocs")
+            if list_iocs is None:
+                self._post(channel, thread, "AI agent not configured; can't reach IOC tools.")
+                return True
+            known = list_iocs().get("iocs", [])
+            match = next((i for i in known
+                          if i.lower() in (name.lower(), "ioc" + name.lower())), None)
+            if match is None:
+                self._post(channel, thread,
+                           f"Unknown IOC `{name}`. Known: " + ", ".join(f"`{i}`" for i in known))
+                return True
+            self.pending_ioc[key] = {"user": user, "action": action, "ioc": match,
+                                     "expires": time.monotonic() + self._IOC_CONFIRM_S}
+            LOGGER.info("IOC %s %s requested by %s — awaiting confirm", action, match, user)
+            self._post(channel, thread,
+                       f":warning: *{action}* `{match}`? Reply `confirm` within "
+                       f"{self._IOC_CONFIRM_S} s, or `cancel`.")
+            return True
+
+        pend = self.pending_ioc.get(key)
+        if pend["user"] != user:
+            return False
+        del self.pending_ioc[key]
+        if words in ("cancel", "no"):
+            self._post(channel, thread, "Cancelled.")
+            return True
+        if time.monotonic() > pend["expires"]:
+            self._post(channel, thread, "Confirmation expired, send the command again.")
+            return True
+        LOGGER.warning("IOC %s %s CONFIRMED by %s", pend["action"], pend["ioc"], user)
+        self._post(channel, thread, f"Running *{pend['action']}* `{pend['ioc']}` …")
+        res = self._tool("ioc_action")(ioc_name=pend["ioc"], action=pend["action"])
+        LOGGER.warning("IOC %s %s result: %s", pend["action"], pend["ioc"], res)
+        ok = bool(res.get("success"))
+        detail = res.get("error") or res.get("reason") or res.get("note") or res.get("status") or ""
+        self._post(channel, thread,
+                   f"{':white_check_mark:' if ok else ':x:'} {pend['action']} "
+                   f"`{pend['ioc']}`: {'done' if ok else 'failed'} {detail}".rstrip())
+        return True
 
     def _agent_answer(self, channel: str, thread: str, text: str):
         from .chat import (build_agent_config, _chat_anthropic, _chat_openai,
@@ -306,9 +394,10 @@ class SlackBridge:
 
     def run(self):
         from slack_bolt.adapter.socket_mode import SocketModeHandler
-        LOGGER.info("Slack bridge connected as %s (read-only, %d tools)",
-                    self.bot_user, len(READ_ONLY_TOOLS))
-        SocketModeHandler(self.app, self.cfg["app_token"]).start()
+        LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d)",
+                    self.bot_user, len(READ_ONLY_TOOLS), len(self.cfg["ioc_admins"]))
+        SocketModeHandler(self.app, self.cfg["app_token"],
+                          proxy=self.cfg.get("slack_proxy")).start()
 
 
 def main():
