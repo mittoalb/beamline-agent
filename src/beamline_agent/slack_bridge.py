@@ -38,6 +38,12 @@ IOC control (opt-in): list Slack member IDs in "ioc_admins" and those users
 can send `start|stop|restart <ioc>`. The bot asks for `confirm` (same user,
 same thread, within 60 s) before acting. This is parsed here, not by the
 model, so nothing the model reads can trigger it. Empty/missing = disabled.
+
+Reconstruction (opt-in, same safeguards): `recon <file|folder>` starts a
+background reconstruction through the beamline's `start_reconstruction`
+tool after `confirm`, and posts the result (plus a middle slice for single
+files) when the job ends. Allowed users: "recon_admins" (defaults to
+"ioc_admins").
 """
 
 from __future__ import annotations
@@ -75,6 +81,10 @@ READ_ONLY_TOOLS = frozenset({
     "list_status_pages", "fetch_url", "ping", "tcp_check", "dns_lookup",
     # docs
     "list_docs", "read_doc", "search_docs",
+    # acquired data / reconstructions (read-only)
+    "count_acquired_data", "view_reconstruction", "reconstruction_status",
+    "plan_reconstruction", "reconstruction_job_status",
+    "list_reconstruction_jobs",
 })
 
 SLACK_PROMPT = """
@@ -90,6 +100,12 @@ For any status question ("is a scan running", "what's happening",
 "is there beam", "is data being saved") call beamline_snapshot FIRST,
 then drill down. pystream and XANES scans publish to
 list_running_scans; TomoScan scans are read from tomoscan_status.
+
+You can answer "how much data was acquired" (count_acquired_data), show a
+reconstructed slice (view_reconstruction) and report reconstruction
+progress. You cannot START a reconstruction or restart an IOC: tell the
+user that an authorised user sends `recon <file or folder>` or
+`restart|start|stop <ioc>` in this chat and then replies `confirm`.
 
 Answer in Slack mrkdwn: *bold* (single asterisks), `code`, short
 bullet lists. No markdown tables, no # headings. Keep it short.
@@ -115,6 +131,7 @@ def _load_bridge_config() -> dict:
     cfg["allowed_users"] = set(cfg.get("allowed_users") or [])
     cfg["allowed_channels"] = set(cfg.get("allowed_channels") or [])
     cfg["ioc_admins"] = set(cfg.get("ioc_admins") or [])
+    cfg["recon_admins"] = set(cfg.get("recon_admins") or cfg["ioc_admins"])
     # HTTP proxy for the Slack connections ONLY (the model API must not use
     # it). Env https_proxy is deliberately not used for that reason.
     cfg["slack_proxy"] = os.environ.get("SLACK_PROXY") or cfg.get("slack_proxy")
@@ -243,7 +260,8 @@ class SlackBridge:
     # ── IOC control (admins only, explicit confirmation) ───────────
 
     _IOC_CMD = re.compile(r"^(start|stop|restart)\s+(\S+)$", re.I)
-    _IOC_CONFIRM_S = 60
+    _RECON_CMD = re.compile(r"^recon(?:struct(?:ion)?)?\s+(\S+)$", re.I)
+    _CONFIRM_S = 60
 
     def _tool(self, name):
         from .chat import build_agent_config
@@ -253,41 +271,27 @@ class SlackBridge:
         return cfg["tool_ctx"]["get_tool"](name)
 
     def _try_ioc_command(self, channel, thread, text, user) -> bool:
-        """Handle `start|stop|restart <ioc>` and `confirm`/`cancel`.
-        Returns True when the message was consumed here."""
-        words = text.strip(" ?!.`*").lower()
+        """Handle `start|stop|restart <ioc>`, `recon <path>` and the
+        `confirm`/`cancel` reply. Returns True when the message was consumed
+        here (never reaches the model)."""
+        clean = text.strip(" ?!.`*")
+        words = clean.lower()
         key = (channel, thread)
-        m = self._IOC_CMD.match(text.strip(" ?!.`*"))
+        m_ioc = self._IOC_CMD.match(clean)
+        m_rec = self._RECON_CMD.match(clean)
         is_reply = words in ("confirm", "yes", "cancel", "no")
-        if not (m or (is_reply and key in self.pending_ioc)):
-            return False
-        if user not in self.cfg["ioc_admins"]:
-            if m:
-                self._post(channel, thread,
-                           "IOC control is not enabled for your account.")
-                return True
+        if not (m_ioc or m_rec or (is_reply and key in self.pending_ioc)):
             return False
 
-        if m:
-            action, name = m.group(1).lower(), m.group(2)
-            list_iocs = self._tool("list_iocs")
-            if list_iocs is None:
-                self._post(channel, thread, "AI agent not configured; can't reach IOC tools.")
+        if m_ioc or m_rec:
+            admins = self.cfg["ioc_admins"] if m_ioc else self.cfg["recon_admins"]
+            if user not in admins:
+                self._post(channel, thread, "That action is not enabled for your account.")
                 return True
-            known = list_iocs().get("iocs", [])
-            match = next((i for i in known
-                          if i.lower() in (name.lower(), "ioc" + name.lower())), None)
-            if match is None:
-                self._post(channel, thread,
-                           f"Unknown IOC `{name}`. Known: " + ", ".join(f"`{i}`" for i in known))
-                return True
-            self.pending_ioc[key] = {"user": user, "action": action, "ioc": match,
-                                     "expires": time.monotonic() + self._IOC_CONFIRM_S}
-            LOGGER.info("IOC %s %s requested by %s — awaiting confirm", action, match, user)
-            self._post(channel, thread,
-                       f":warning: *{action}* `{match}`? Reply `confirm` within "
-                       f"{self._IOC_CONFIRM_S} s, or `cancel`.")
-            return True
+            if m_ioc:
+                return self._ask_ioc(channel, thread, key, user,
+                                     m_ioc.group(1).lower(), m_ioc.group(2))
+            return self._ask_recon(channel, thread, key, user, m_rec.group(1))
 
         pend = self.pending_ioc.get(key)
         if pend["user"] != user:
@@ -299,6 +303,32 @@ class SlackBridge:
         if time.monotonic() > pend["expires"]:
             self._post(channel, thread, "Confirmation expired, send the command again.")
             return True
+        if pend["kind"] == "recon":
+            return self._run_recon(channel, thread, user, pend)
+        return self._run_ioc(channel, thread, user, pend)
+
+    def _ask_ioc(self, channel, thread, key, user, action, name):
+        list_iocs = self._tool("list_iocs")
+        if list_iocs is None:
+            self._post(channel, thread, "AI agent not configured; can't reach IOC tools.")
+            return True
+        known = list_iocs().get("iocs", [])
+        match = next((i for i in known
+                      if i.lower() in (name.lower(), "ioc" + name.lower())), None)
+        if match is None:
+            self._post(channel, thread,
+                       f"Unknown IOC `{name}`. Known: " + ", ".join(f"`{i}`" for i in known))
+            return True
+        self.pending_ioc[key] = {"kind": "ioc", "user": user, "action": action,
+                                 "ioc": match,
+                                 "expires": time.monotonic() + self._CONFIRM_S}
+        LOGGER.info("IOC %s %s requested by %s, awaiting confirm", action, match, user)
+        self._post(channel, thread,
+                   f":warning: *{action}* `{match}`? Reply `confirm` within "
+                   f"{self._CONFIRM_S} s, or `cancel`.")
+        return True
+
+    def _run_ioc(self, channel, thread, user, pend):
         LOGGER.warning("IOC %s %s CONFIRMED by %s", pend["action"], pend["ioc"], user)
         self._post(channel, thread, f"Running *{pend['action']}* `{pend['ioc']}` …")
         res = self._tool("ioc_action")(ioc_name=pend["ioc"], action=pend["action"])
@@ -309,6 +339,79 @@ class SlackBridge:
                    f"{':white_check_mark:' if ok else ':x:'} {pend['action']} "
                    f"`{pend['ioc']}`: {'done' if ok else 'failed'} {detail}".rstrip())
         return True
+
+    def _ask_recon(self, channel, thread, key, user, target):
+        plan_t = self._tool("plan_reconstruction")
+        if plan_t is None or self._tool("start_reconstruction") is None:
+            self._post(channel, thread, "Reconstruction tools are not available on this beamline.")
+            return True
+        plan = plan_t(path=target)
+        if plan.get("error"):
+            self._post(channel, thread, f":x: {plan['error']}")
+            return True
+        self.pending_ioc[key] = {"kind": "recon", "user": user, "path": plan["path"],
+                                 "expires": time.monotonic() + self._CONFIRM_S}
+        LOGGER.info("recon %s requested by %s, awaiting confirm", plan["path"], user)
+        self._post(channel, thread,
+                   f":warning: Reconstruct `{plan['path']}`?\n"
+                   f"{plan.get('summary', '')} on the least busy GPU of tomo2/tomo3. "
+                   f"Reply `confirm` within {self._CONFIRM_S} s, or `cancel`.")
+        return True
+
+    def _run_recon(self, channel, thread, user, pend):
+        LOGGER.warning("recon %s CONFIRMED by %s", pend["path"], user)
+        res = self._tool("start_reconstruction")(path=pend["path"])
+        LOGGER.warning("recon %s start result: %s", pend["path"], res)
+        if not res.get("success"):
+            self._post(channel, thread, f":x: Could not start: {res.get('error', res)}")
+            return True
+        self._post(channel, thread,
+                   f":rocket: Started job `{res['job_id']}` ({res['kind']}) on "
+                   f"*{res['host']}* GPU {res['gpu']}. I'll post here when it finishes.")
+        threading.Thread(target=self._watch_recon, args=(channel, thread, res),
+                         daemon=True).start()
+        return True
+
+    def _watch_recon(self, channel, thread, job):
+        """Poll the job and report back when it ends (a few minutes to hours)."""
+        status = self._tool("reconstruction_job_status")
+        deadline = time.monotonic() + 6 * 3600
+        unknown = 0
+        while time.monotonic() < deadline:
+            time.sleep(30)
+            try:
+                st = status(job_id=job["job_id"])
+            except Exception:
+                continue
+            state = st.get("state")
+            unknown = unknown + 1 if state == "unknown" else 0
+            if state in ("done", "failed") or unknown >= 3:
+                break
+        else:
+            self._post(channel, thread, f":hourglass: Job `{job['job_id']}` is still running after 6 h.")
+            return
+        mins = st.get("elapsed_min")
+        if state == "done":
+            self._post(channel, thread,
+                       f":white_check_mark: Reconstruction `{job['job_id']}` finished "
+                       f"in {mins} min on {job['host']}.")
+            if job["kind"] == "ai-full":
+                try:
+                    img = self._tool("view_reconstruction")(path=job["path"])
+                    if img.get("image_base64"):
+                        import base64
+                        self.app.client.files_upload_v2(
+                            channel=channel, thread_ts=thread,
+                            content=base64.b64decode(img["image_base64"]),
+                            filename=f"recon_{job['job_id']}.png",
+                            title=f"middle slice, {os.path.basename(job['path'])}")
+                except Exception as ex:
+                    LOGGER.warning("recon image upload failed: %s", ex)
+        else:
+            tail = (st.get("log_tail") or "")[-500:]
+            self._post(channel, thread,
+                       f":x: Reconstruction `{job['job_id']}` {state} after {mins} min "
+                       f"(host {job['host']}).\n```{tail}```")
 
     def _agent_answer(self, channel: str, thread: str, text: str):
         from .chat import (build_agent_config, _chat_anthropic, _chat_openai,
@@ -394,8 +497,9 @@ class SlackBridge:
 
     def run(self):
         from slack_bolt.adapter.socket_mode import SocketModeHandler
-        LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d)",
-                    self.bot_user, len(READ_ONLY_TOOLS), len(self.cfg["ioc_admins"]))
+        LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d, recon admins: %d)",
+                    self.bot_user, len(READ_ONLY_TOOLS), len(self.cfg["ioc_admins"]),
+                    len(self.cfg["recon_admins"]))
         SocketModeHandler(self.app, self.cfg["app_token"],
                           proxy=self.cfg.get("slack_proxy")).start()
 
