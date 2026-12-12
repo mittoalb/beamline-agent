@@ -469,7 +469,10 @@ class SlackBridge:
     _IOC_CMD = re.compile(r"^(start|stop|restart)\s+(\S+)$", re.I)
     _RECON_CMD = re.compile(r"^recon(?:struct(?:ion)?)?\s+(\S+)$", re.I)
     _CONFIRM_S = 60
-    _SLICES_CMD = re.compile(r"^(?:slices?|slider|browse)\s+(\S+)$", re.I)
+    _SLICES_CMD = re.compile(
+        r"^(?:(?:show|open|browse|scroll|view)\s+)?(?:me\s+)?(?:the\s+)?"
+        r"(?:slices|slider|slides?|browse|scroll)\s+(?:of\s+|for\s+|in\s+|through\s+)?"
+        r"(?:dataset\s+|scan\s+|file\s+)?(\S+)$", re.I)
 
     def _tool(self, name):
         from .chat import build_agent_config
