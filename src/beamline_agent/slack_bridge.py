@@ -90,6 +90,35 @@ READ_ONLY_TOOLS = frozenset({
     "read_b_hutch_pressure",
 })
 
+# Extra tools for the bot manager only. Every call is held until the manager
+# replies `confirm` in the thread (see _confirm_in_slack): the model cannot
+# approve its own action. Deliberately absent: bash, read_file, subagents,
+# GUI tools, learned notes.
+MANAGER_WRITE_TOOLS = frozenset({
+    "caput", "tomoscan_start", "tomoscan_abort", "ioc_action",
+    "start_reconstruction", "schedule_job", "cancel_job",
+})
+
+MANAGER_PROMPT = """
+# BOT MANAGER MODE (overrides the read-only text above for write tools)
+
+The person writing is the authorised bot manager, and you may use the write
+tools: caput (motors, PVs), tomoscan_start, tomoscan_abort, ioc_action,
+start_reconstruction, schedule_job, cancel_job. Before any of them runs, the
+manager is asked in Slack to reply `confirm`; you cannot skip that.
+
+- Propose ONE action at a time. Say exactly what: PV or motor, target value,
+  and the current value you read first. If the request is ambiguous (which
+  motor, which value, which units) ask before calling a write tool.
+- After a move, read the position back and report the readback, not the
+  request. If the confirmation is declined or times out, stop and say so.
+- Never chain several writes without waiting for each result.
+- If the manager has switched auto-confirm on, your writes run immediately
+  with no question asked, so be stricter: one action at a time, read the
+  current value first, check the readback after.
+- Shell commands, file reads and GUI actions are not available over Slack.
+"""
+
 SLACK_PROMPT = """
 # SLACK, READ-ONLY (overrides anything above about acting)
 
@@ -143,30 +172,34 @@ def _load_bridge_config() -> dict:
     cfg["allowed_channels"] = set(cfg.get("allowed_channels") or [])
     cfg["ioc_admins"] = set(cfg.get("ioc_admins") or [])
     cfg["recon_admins"] = set(cfg.get("recon_admins") or cfg["ioc_admins"])
+    cfg["bot_manager"] = set(cfg.get("bot_manager") or [])
     # HTTP proxy for the Slack connections ONLY (the model API must not use
     # it). Env https_proxy is deliberately not used for that reason.
     cfg["slack_proxy"] = os.environ.get("SLACK_PROXY") or cfg.get("slack_proxy")
     return cfg
 
 
-def _read_only_tool_ctx(tool_ctx: dict) -> dict:
-    """Filter a full tool context down to READ_ONLY_TOOLS."""
+def _read_only_tool_ctx(tool_ctx: dict, extra_write=frozenset()) -> dict:
+    """Filter a full tool context down to READ_ONLY_TOOLS (plus, for the bot
+    manager, `extra_write` tools that are confirmed one by one)."""
+    allowed = READ_ONLY_TOOLS | set(extra_write)
     ctx = dict(tool_ctx)
     ctx["tool_specs_anthropic"] = [
         t for t in tool_ctx.get("tool_specs_anthropic", [])
-        if t.get("name") in READ_ONLY_TOOLS]
+        if t.get("name") in allowed]
     ctx["tool_specs_openai"] = [
         t for t in tool_ctx.get("tool_specs_openai", [])
-        if (t.get("function") or {}).get("name") in READ_ONLY_TOOLS]
+        if (t.get("function") or {}).get("name") in allowed]
     full_get = tool_ctx.get("get_tool") or (lambda _n: None)
 
     def get_tool(name):
-        if name not in READ_ONLY_TOOLS:
+        if name not in allowed:
             return lambda **_kw: {"error": f"{name} is not available over "
-                                           "Slack (read-only)."}
+                                           "Slack."}
         return full_get(name)
     ctx["get_tool"] = get_tool
-    ctx["write_tools"] = set()
+    ctx["write_tools"] = set(extra_write)
+    ctx["confirm_all_writes"] = True     # no caput bypass list over Slack
     ctx["is_destructive"] = lambda _cmd: True
     return ctx
 
@@ -215,6 +248,8 @@ class SlackBridge:
         self.history_proto: dict[str, str] = {}
         self.lock = threading.Lock()
         self.pending_ioc: dict = {}   # (channel, thread) → pending IOC action
+        self.pending_tool: dict = {}  # (channel, thread) → model write awaiting confirm
+        self.auto_confirm_until = 0.0  # monotonic deadline; 0 = off (never persisted)
         self.bot_user = self.app.client.auth_test()["user_id"]
         self.app.event("app_mention")(self._on_mention)
         self.app.event("message")(self._on_message)
@@ -270,7 +305,7 @@ class SlackBridge:
             if text.lower().strip(" ?!.") in ("status", "st", "s"):
                 self._post(channel, thread, _status_snapshot_text())
                 return
-            self._agent_answer(channel, thread, text)
+            self._agent_answer(channel, thread, text, user)
         except Exception as ex:
             LOGGER.exception("answer failed")
             try:
@@ -301,6 +336,16 @@ class SlackBridge:
         m_ioc = self._IOC_CMD.match(clean)
         m_rec = self._RECON_CMD.match(clean)
         is_reply = words in ("confirm", "yes", "cancel", "no")
+        m_auto = self._AUTO_CMD.match(clean)
+        if m_auto:
+            return self._auto_command(channel, thread, user, m_auto)
+        tp = self.pending_tool.get(key)
+        if is_reply and tp is not None:
+            if tp["user"] != user:
+                return False
+            tp["approved"] = words in ("confirm", "yes")
+            tp["event"].set()
+            return True
         if not (m_ioc or m_rec or (is_reply and key in self.pending_ioc)):
             return False
 
@@ -343,6 +388,10 @@ class SlackBridge:
         self.pending_ioc[key] = {"kind": "ioc", "user": user, "action": action,
                                  "ioc": match,
                                  "expires": time.monotonic() + self._CONFIRM_S}
+        if self._auto_active(user):
+            LOGGER.warning("IOC %s %s AUTO-CONFIRMED (%s)", action, match, user)
+            self._post(channel, thread, f":zap: auto-confirmed: *{action}* `{match}`")
+            return self._run_ioc(channel, thread, user, self.pending_ioc.pop(key))
         LOGGER.info("IOC %s %s requested by %s, awaiting confirm", action, match, user)
         self._post(channel, thread,
                    f":warning: *{action}* `{match}`? Reply `confirm` within "
@@ -373,6 +422,10 @@ class SlackBridge:
             return True
         self.pending_ioc[key] = {"kind": "recon", "user": user, "path": plan["path"],
                                  "expires": time.monotonic() + self._CONFIRM_S}
+        if self._auto_active(user):
+            LOGGER.warning("recon %s AUTO-CONFIRMED (%s)", plan["path"], user)
+            self._post(channel, thread, f":zap: auto-confirmed: reconstruct `{plan['path']}`")
+            return self._run_recon(channel, thread, user, self.pending_ioc.pop(key))
         LOGGER.info("recon %s requested by %s, awaiting confirm", plan["path"], user)
         self._post(channel, thread,
                    f":warning: Reconstruct `{plan['path']}`?\n"
@@ -435,7 +488,68 @@ class SlackBridge:
                        f":x: Reconstruction `{job['job_id']}` {state} after {mins} min "
                        f"(host {job['host']}).\n```{tail}```")
 
-    def _agent_answer(self, channel: str, thread: str, text: str):
+    _AUTO_CMD = re.compile(
+        r"^auto[- ]?confirm\s+(on|off|status)(?:\s+(\d+)\s*(?:min|m)?)?$", re.I)
+    _AUTO_DEFAULT_MIN, _AUTO_MAX_MIN = 60, 480
+
+    def _auto_active(self, user) -> bool:
+        return (user in self.cfg["bot_manager"]
+                and time.monotonic() < self.auto_confirm_until)
+
+    def _auto_command(self, channel, thread, user, m) -> bool:
+        """`autoconfirm on [minutes] | off | status`, manager only. Parsed here
+        (never by the model), off by default, never persisted, expires."""
+        if user not in self.cfg["bot_manager"]:
+            self._post(channel, thread, "That action is not enabled for your account.")
+            return True
+        what = m.group(1).lower()
+        if what == "on":
+            mins = min(int(m.group(2) or self._AUTO_DEFAULT_MIN), self._AUTO_MAX_MIN)
+            self.auto_confirm_until = time.monotonic() + mins * 60
+            LOGGER.warning("AUTO-CONFIRM ON for %d min by %s", mins, user)
+            self._post(channel, thread,
+                       f":rotating_light: *Auto-confirm is ON for {mins} min.* Your writes "
+                       "(motors, PVs, scans, IOCs, reconstructions) will run WITHOUT asking. "
+                       "Send `autoconfirm off` to stop. It also resets when the bot restarts.")
+        elif what == "off":
+            self.auto_confirm_until = 0.0
+            LOGGER.warning("AUTO-CONFIRM OFF by %s", user)
+            self._post(channel, thread, ":lock: Auto-confirm is OFF. Every write asks for `confirm`.")
+        else:
+            left = self.auto_confirm_until - time.monotonic()
+            self._post(channel, thread,
+                       f":rotating_light: Auto-confirm is ON, {int(left // 60) + 1} min left."
+                       if left > 0 else ":lock: Auto-confirm is OFF.")
+        return True
+
+    def _confirm_in_slack(self, channel, thread, user, message) -> bool:
+        """Confirmation callback for the manager's write tools: post what is
+        about to happen and block until `confirm`/`cancel` from that user."""
+        key = (channel, thread)
+        if self._auto_active(user):
+            LOGGER.warning("manager write AUTO-CONFIRMED (%s): %s", user,
+                           " ".join(message.split())[:300])
+            self._post(channel, thread, f":zap: auto-confirmed:\n```{message.strip()}```")
+            return True
+        pend = {"user": user, "event": threading.Event(), "approved": False}
+        self.pending_tool[key] = pend
+        LOGGER.warning("manager write awaiting confirm (%s): %s", user,
+                       " ".join(message.split())[:300])
+        self._post(channel, thread,
+                   f":warning: *Confirm?*\n```{message.strip()}```\n"
+                   f"Reply `confirm` within {self._CONFIRM_S} s, or `cancel`.")
+        pend["event"].wait(self._CONFIRM_S)
+        self.pending_tool.pop(key, None)
+        if pend["approved"]:
+            LOGGER.warning("manager write CONFIRMED by %s", user)
+        else:
+            LOGGER.warning("manager write NOT confirmed (%s)",
+                           "timeout" if not pend["event"].is_set() else "cancelled")
+            if not pend["event"].is_set():
+                self._post(channel, thread, "Confirmation timed out; nothing was done.")
+        return pend["approved"]
+
+    def _agent_answer(self, channel: str, thread: str, text: str, user=None):
         from .chat import (build_agent_config, _chat_anthropic, _chat_openai,
                            _trim_history, _flatten_history, _to_history_message,
                            _is_turn_start,
@@ -447,8 +561,14 @@ class SlackBridge:
             self._post(channel, thread, "AI agent not configured (model / URL "
                        "missing in ~/.pystream/agent_settings.json).")
             return
-        tool_ctx = _read_only_tool_ctx(cfg["tool_ctx"])
+        manager = bool(user) and user in self.cfg["bot_manager"]
+        tool_ctx = _read_only_tool_ctx(
+            cfg["tool_ctx"], MANAGER_WRITE_TOOLS if manager else frozenset())
         system = cfg["system_prompt"].rstrip() + "\n\n" + SLACK_PROMPT
+        if manager:
+            system += "\n" + MANAGER_PROMPT
+        confirm_cb = ((lambda _title, msg: self._confirm_in_slack(channel, thread, user, msg))
+                      if manager else (lambda *_a: False))
         proto = cfg["protocol"]
         key = f"{channel}:{thread}"
         with self.lock:
@@ -476,14 +596,14 @@ class SlackBridge:
                 images.append((name, result["image_base64"]))
 
         WORKER_CTX.emit_tool = emit_tool
-        WORKER_CTX.confirm = lambda *_a: False
+        WORKER_CTX.confirm = lambda *_a: False   # sub-agents never get write access
         turn: list = []
         try:
             fn = _chat_anthropic if proto == PROTOCOL_ANTHROPIC else _chat_openai
             if proto not in (PROTOCOL_ANTHROPIC, PROTOCOL_OPENAI):
                 raise ValueError(f"unknown protocol {proto!r}")
             answer, _usage = fn(cfg["url"], cfg["key"], cfg["model"], system,
-                                hist, text, emit_tool, lambda *_a: False,
+                                hist, text, emit_tool, confirm_cb,
                                 tool_ctx, turn_sink=turn)
         finally:
             for attr in ("emit_tool", "confirm"):
@@ -519,9 +639,9 @@ class SlackBridge:
 
     def run(self):
         from slack_bolt.adapter.socket_mode import SocketModeHandler
-        LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d, recon admins: %d)",
+        LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d, recon admins: %d, manager: %d)",
                     self.bot_user, len(READ_ONLY_TOOLS), len(self.cfg["ioc_admins"]),
-                    len(self.cfg["recon_admins"]))
+                    len(self.cfg["recon_admins"]), len(self.cfg["bot_manager"]))
         SocketModeHandler(self.app, self.cfg["app_token"],
                           proxy=self.cfg.get("slack_proxy")).start()
 

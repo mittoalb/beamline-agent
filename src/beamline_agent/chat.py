@@ -373,7 +373,8 @@ def _needs_confirmation(name: str, arguments: dict, tool_ctx: dict) -> bool:
     `tool_ctx` supplies the write-set and the bash-heuristic from the
     active beamline."""
     if name in tool_ctx.get("write_tools", set()):
-        if name == "caput" and _caput_bypassed(arguments.get("pv_name", "")):
+        if (name == "caput" and not tool_ctx.get("confirm_all_writes")
+                and _caput_bypassed(arguments.get("pv_name", ""))):
             return False
         return True
     if name == "bash":
