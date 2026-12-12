@@ -143,6 +143,9 @@ For any status question ("is a scan running", "what's happening",
 then drill down. pystream and XANES scans publish to
 list_running_scans; TomoScan scans are read from tomoscan_status.
 
+Only when a specific person must act (approve, fix, decide), tag them with a
+Slack mention: the bot manager is {MANAGER_MENTION}. Do not tag anyone for
+plain answers, and never tag people just to be polite.
 Data sets need no full path: tools and the `slices`/`recon` commands accept a
 file name, a scan number ("190") or "latest", and find it under the data root
 (newest experiment first). Never ask the user for a path; pass what they said.
@@ -446,6 +449,14 @@ class SlackBridge:
             except Exception:
                 pass
 
+    @staticmethod
+    def _tag(user) -> str:
+        """Slack mention that notifies `user` (empty when unknown)."""
+        return f"<@{user}> " if user else ""
+
+    def _managers_tag(self) -> str:
+        return " ".join(f"<@{u}>" for u in self.cfg["bot_manager"])
+
     def _post(self, channel, thread, text):
         return self.app.client.chat_postMessage(
             channel=channel, thread_ts=thread, text=text[:39000],
@@ -513,7 +524,10 @@ class SlackBridge:
         if m_ioc or m_rec:
             admins = self.cfg["ioc_admins"] if m_ioc else self.cfg["recon_admins"]
             if user not in admins:
-                self._post(channel, thread, "That action is not enabled for your account.")
+                self._post(channel, thread,
+                           f"That action is not enabled for your account. "
+                           f"{self._managers_tag()} {self._tag(user)}asked for "
+                           f"`{clean}`; it needs your action.".replace("  ", " "))
                 return True
             if m_ioc:
                 return self._ask_ioc(channel, thread, key, user,
@@ -528,7 +542,7 @@ class SlackBridge:
             self._post(channel, thread, "Cancelled.")
             return True
         if time.monotonic() > pend["expires"]:
-            self._post(channel, thread, "Confirmation expired, send the command again.")
+            self._post(channel, thread, f"{self._tag(user)}Confirmation expired, send the command again.")
             return True
         if pend["kind"] == "recon":
             return self._run_recon(channel, thread, user, pend)
@@ -555,7 +569,7 @@ class SlackBridge:
             return self._run_ioc(channel, thread, user, self.pending_ioc.pop(key))
         LOGGER.info("IOC %s %s requested by %s, awaiting confirm", action, match, user)
         self._post(channel, thread,
-                   f":warning: *{action}* `{match}`? Reply `confirm` within "
+                   f"{self._tag(user)}:warning: *{action}* `{match}`? Reply `confirm` within "
                    f"{self._CONFIRM_S} s, or `cancel`.")
         return True
 
@@ -589,7 +603,7 @@ class SlackBridge:
             return self._run_recon(channel, thread, user, self.pending_ioc.pop(key))
         LOGGER.info("recon %s requested by %s, awaiting confirm", plan["path"], user)
         self._post(channel, thread,
-                   f":warning: Reconstruct `{plan['path']}`?\n"
+                   f"{self._tag(user)}:warning: Reconstruct `{plan['path']}`?\n"
                    f"{plan.get('summary', '')} on the least busy GPU of tomo2/tomo3. "
                    f"Reply `confirm` within {self._CONFIRM_S} s, or `cancel`.")
         return True
@@ -599,16 +613,16 @@ class SlackBridge:
         res = self._tool("start_reconstruction")(path=pend["path"])
         LOGGER.warning("recon %s start result: %s", pend["path"], res)
         if not res.get("success"):
-            self._post(channel, thread, f":x: Could not start: {res.get('error', res)}")
+            self._post(channel, thread, f"{self._tag(user)}:x: Could not start: {res.get('error', res)}")
             return True
         self._post(channel, thread,
                    f":rocket: Started job `{res['job_id']}` ({res['kind']}) on "
                    f"*{res['host']}* GPU {res['gpu']}. I'll post here when it finishes.")
-        threading.Thread(target=self._watch_recon, args=(channel, thread, res),
+        threading.Thread(target=self._watch_recon, args=(channel, thread, res, user),
                          daemon=True).start()
         return True
 
-    def _watch_recon(self, channel, thread, job):
+    def _watch_recon(self, channel, thread, job, user=None):
         """Poll the job and report back when it ends (a few minutes to hours)."""
         status = self._tool("reconstruction_job_status")
         deadline = time.monotonic() + 6 * 3600
@@ -624,12 +638,12 @@ class SlackBridge:
             if state in ("done", "failed") or unknown >= 3:
                 break
         else:
-            self._post(channel, thread, f":hourglass: Job `{job['job_id']}` is still running after 6 h.")
+            self._post(channel, thread, f"{self._tag(user)}:hourglass: Job `{job['job_id']}` is still running after 6 h.")
             return
         mins = st.get("elapsed_min")
         if state == "done":
             self._post(channel, thread,
-                       f":white_check_mark: Reconstruction `{job['job_id']}` finished "
+                       f"{self._tag(user)}:white_check_mark: Reconstruction `{job['job_id']}` finished "
                        f"in {mins} min on {job['host']}.")
             if job["kind"] == "ai-full":
                 try:
@@ -646,7 +660,7 @@ class SlackBridge:
         else:
             tail = (st.get("log_tail") or "")[-500:]
             self._post(channel, thread,
-                       f":x: Reconstruction `{job['job_id']}` {state} after {mins} min "
+                       f"{self._tag(user)}:x: Reconstruction `{job['job_id']}` {state} after {mins} min "
                        f"(host {job['host']}).\n```{tail}```")
 
     _AUTO_CMD = re.compile(
@@ -697,7 +711,7 @@ class SlackBridge:
         LOGGER.warning("manager write awaiting confirm (%s): %s", user,
                        " ".join(message.split())[:300])
         self._post(channel, thread,
-                   f":warning: *Confirm?*\n```{message.strip()}```\n"
+                   f"{self._tag(user)}:warning: *Confirm?*\n```{message.strip()}```\n"
                    f"Reply `confirm` within {self._CONFIRM_S} s, or `cancel`.")
         pend["event"].wait(self._CONFIRM_S)
         self.pending_tool.pop(key, None)
@@ -707,7 +721,7 @@ class SlackBridge:
             LOGGER.warning("manager write NOT confirmed (%s)",
                            "timeout" if not pend["event"].is_set() else "cancelled")
             if not pend["event"].is_set():
-                self._post(channel, thread, "Confirmation timed out; nothing was done.")
+                self._post(channel, thread, f"{self._tag(user)}Confirmation timed out; nothing was done.")
         return pend["approved"]
 
     def _agent_answer(self, channel: str, thread: str, text: str, user=None):
@@ -725,7 +739,9 @@ class SlackBridge:
         manager = bool(user) and user in self.cfg["bot_manager"]
         tool_ctx = _read_only_tool_ctx(
             cfg["tool_ctx"], MANAGER_WRITE_TOOLS if manager else frozenset())
-        system = cfg["system_prompt"].rstrip() + "\n\n" + SLACK_PROMPT
+        mgr = " ".join(f"<@{u}>" for u in self.cfg["bot_manager"]) or "(none configured)"
+        system = (cfg["system_prompt"].rstrip() + "\n\n"
+                  + SLACK_PROMPT.replace("{MANAGER_MENTION}", mgr))
         if manager:
             system += "\n" + MANAGER_PROMPT
         confirm_cb = ((lambda _title, msg: self._confirm_in_slack(channel, thread, user, msg))
