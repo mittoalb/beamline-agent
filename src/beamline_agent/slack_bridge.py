@@ -96,6 +96,8 @@ READ_ONLY_TOOLS = frozenset({
     "run_info_command", "command_job_status",
     # sample-plane pixel size (bl_gui PV, microns)
     "read_pixel_size",
+    # Google Slides link of a data set (tomolog upload log)
+    "find_slides_link",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
