@@ -261,6 +261,7 @@ class SlackBridge:
         self.bot_user = self.app.client.auth_test()["user_id"]
         self.app.event("app_mention")(self._on_mention)
         self.app.event("message")(self._on_message)
+        self.app.action(re.compile(r"^sl_"))(self._on_slice_action)
 
     # ── access control ─────────────────────────────────────────────
 
@@ -301,6 +302,145 @@ class SlackBridge:
 
     # ── answering ──────────────────────────────────────────────────
 
+    # ── slice viewer (buttons + dropdown, read-only) ───────────────
+
+    def _slice_png(self, path, idx):
+        res = self._tool("view_reconstruction")(path=path, slice=str(idx),
+                                                max_dim=900)
+        if res.get("error"):
+            raise RuntimeError(res["error"])
+        import base64
+        return base64.b64decode(res["image_base64"])
+
+    def _slice_upload(self, png, name):
+        """Upload privately (no channel post) and return the file id once
+        Slack can use it in an image block."""
+        up = self.app.client.files_upload_v2(
+            content=png, filename=f"{name}_{time.strftime('%H%M%S')}.png",
+            title=name)
+        return up["file"]["id"]
+
+    def _slice_blocks(self, fid, path, idx, n):
+        name = os.path.basename(path.rstrip("/")) or path
+        last = n - 1
+
+        def btn(label, to, aid):
+            to = max(0, min(last, to))
+            return {"type": "button", "text": {"type": "plain_text", "text": label},
+                    "action_id": aid, "value": json.dumps({"p": path, "i": to, "n": n})}
+
+        step = max(1, n // 80)
+        picks = sorted({min(last, k * max(1, n // 90)) for k in range(91)} | {idx, last})
+        opts = [{"text": {"type": "plain_text", "text": f"slice {k}"},
+                 "value": str(k)} for k in picks[:100]]
+        sel = {"type": "static_select", "action_id": "sl_jump",
+               "placeholder": {"type": "plain_text", "text": "Jump to slice"},
+               "options": opts}
+        cur = next((o for o in opts if int(o["value"]) == idx), None)
+        if cur:
+            sel["initial_option"] = cur
+        return [
+            {"type": "section", "text": {"type": "mrkdwn",
+             "text": f"*{name}*  slice *{idx}* / {last}"}},
+            {"type": "image", "slack_file": {"id": fid},
+             "alt_text": f"slice {idx} of {name}"},
+            {"type": "actions", "elements": [
+                btn("⏪ -%d" % (10 * step), idx - 10 * step, "sl_b1"),
+                btn("◀ -%d" % step, idx - step, "sl_b2"),
+                btn("%d ▶" % step, idx + step, "sl_b3"),
+                btn("%d ⏩" % (10 * step), idx + 10 * step, "sl_b4"),
+                sel,
+                {"type": "button", "text": {"type": "plain_text", "text": "✖ Close"},
+                 "action_id": "sl_close", "value": "x"}]},
+        ]
+
+    def _slice_viewer_start(self, channel, thread, user, target):
+        if not self._allowed({"user": user, "channel": channel}):
+            return
+        cnt = self._tool("reconstruction_slice_count")
+        if cnt is None or self._tool("view_reconstruction") is None:
+            self._post(channel, thread, "Slice viewer is not available on this beamline.")
+            return
+        c = cnt(path=target)
+        if c.get("error"):
+            self._post(channel, thread, f":x: {c['error']}")
+            return
+        n, idx = c["n_slices"], c["n_slices"] // 2
+        msg = self._post(channel, thread, "Rendering slice %d …" % idx)
+        try:
+            fid = self._slice_upload(self._slice_png(target, idx), "slice")
+            blocks = self._slice_blocks(fid, target, idx, n)
+            for attempt in range(5):     # file may need a moment to be usable
+                try:
+                    self.app.client.chat_update(
+                        channel=channel, ts=msg["ts"], blocks=blocks,
+                        text=f"slice {idx} of {target}")
+                    return
+                except Exception as ex:
+                    if attempt == 4:
+                        raise
+                    time.sleep(1.5)
+        except Exception as ex:
+            LOGGER.exception("slice viewer start failed")
+            self.app.client.chat_update(channel=channel, ts=msg["ts"],
+                                        text=f":x: could not render: {ex}")
+
+    def _on_slice_action(self, ack, body, action):
+        ack()
+        user = (body.get("user") or {}).get("id")
+        chan = (body.get("channel") or {}).get("id", "")
+        msg = body.get("message") or {}
+        if not self._allowed({"user": user, "channel": chan}):
+            return
+        self.pool.submit(self._slice_action_work, chan, msg, user, action)
+
+    def _slice_action_work(self, chan, msg, user, action):
+        ts = msg.get("ts")
+        old = None
+        for b in msg.get("blocks", []):
+            if b.get("type") == "image":
+                old = (b.get("slack_file") or {}).get("id")
+        try:
+            if action["action_id"] == "sl_close":
+                self.app.client.chat_delete(channel=chan, ts=ts)
+            else:
+                d = None
+                for b in msg.get("blocks", []):
+                    for el in b.get("elements", []) if b.get("type") == "actions" else []:
+                        if el.get("type") == "button" and el.get("action_id") != "sl_close":
+                            d = json.loads(el["value"])
+                            break
+                if action["action_id"] == "sl_jump":
+                    idx = int(action["selected_option"]["value"])
+                else:
+                    idx = int(json.loads(action["value"])["i"])
+                if d is None:
+                    raise RuntimeError("viewer state lost, run `slices <path>` again")
+                path, n = d["p"], int(d["n"])
+                fid = self._slice_upload(self._slice_png(path, idx), "slice")
+                blocks = self._slice_blocks(fid, path, idx, n)
+                for attempt in range(5):
+                    try:
+                        self.app.client.chat_update(channel=chan, ts=ts, blocks=blocks,
+                                                    text=f"slice {idx} of {path}")
+                        break
+                    except Exception:
+                        if attempt == 4:
+                            raise
+                        time.sleep(1.5)
+            if old:    # keep the workspace tidy: drop the slice just replaced
+                try:
+                    self.app.client.files_delete(file=old)
+                except Exception as ex:
+                    LOGGER.info("could not delete old slice file: %s", ex)
+        except Exception as ex:
+            LOGGER.warning("slice action failed: %s", ex)
+            try:
+                self.app.client.chat_postMessage(channel=chan, thread_ts=ts,
+                                                 text=f":x: {ex}")
+            except Exception:
+                pass
+
     def _post(self, channel, thread, text):
         return self.app.client.chat_postMessage(
             channel=channel, thread_ts=thread, text=text[:39000],
@@ -326,6 +466,7 @@ class SlackBridge:
     _IOC_CMD = re.compile(r"^(start|stop|restart)\s+(\S+)$", re.I)
     _RECON_CMD = re.compile(r"^recon(?:struct(?:ion)?)?\s+(\S+)$", re.I)
     _CONFIRM_S = 60
+    _SLICES_CMD = re.compile(r"^(?:slices?|slider|browse)\s+(\S+)$", re.I)
 
     def _tool(self, name):
         from .chat import build_agent_config
@@ -343,6 +484,10 @@ class SlackBridge:
         key = (channel, thread)
         m_ioc = self._IOC_CMD.match(clean)
         m_rec = self._RECON_CMD.match(clean)
+        m_sl = self._SLICES_CMD.match(clean)
+        if m_sl:
+            self._slice_viewer_start(channel, thread, user, m_sl.group(1))
+            return True
         is_reply = words in ("confirm", "yes", "cancel", "no")
         m_auto = self._AUTO_CMD.match(clean)
         if m_auto:
