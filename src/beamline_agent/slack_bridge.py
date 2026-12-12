@@ -94,6 +94,8 @@ READ_ONLY_TOOLS = frozenset({
     # can run without the manager; run_command is manager-only below)
     "list_conda_envs", "list_conda_packages", "list_catalog_commands",
     "run_info_command", "command_job_status",
+    # sample-plane pixel size (bl_gui PV, microns)
+    "read_pixel_size",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
