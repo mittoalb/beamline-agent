@@ -48,6 +48,7 @@ files) when the job ends. Allowed users: "recon_admins" (defaults to
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import os
@@ -158,6 +159,16 @@ def _read_only_tool_ctx(tool_ctx: dict) -> dict:
     ctx["write_tools"] = set()
     ctx["is_destructive"] = lambda _cmd: True
     return ctx
+
+
+def _unslack(text: str) -> str:
+    """Undo Slack's message formatting so commands see what the user typed:
+    `<http://a.h5|a.h5>` -> a.h5, `<url>` -> url, &amp; -> &, and the
+    backticks / bold / italic markers people wrap paths in."""
+    t = re.sub(r"<([^<>|]+)\|([^<>]+)>", r"\2", text or "")
+    t = re.sub(r"<([^<>]+)>", lambda m: re.sub(r"^(?:https?|mailto|tel):(?://)?", "", m.group(1)), t)
+    t = html.unescape(t)
+    return t.replace("`", "").replace("*", "").strip()
 
 
 def _status_snapshot_text() -> str:
@@ -274,7 +285,7 @@ class SlackBridge:
         """Handle `start|stop|restart <ioc>`, `recon <path>` and the
         `confirm`/`cancel` reply. Returns True when the message was consumed
         here (never reaches the model)."""
-        clean = text.strip(" ?!.`*")
+        clean = _unslack(text).strip(" ?!.")
         words = clean.lower()
         key = (channel, thread)
         m_ioc = self._IOC_CMD.match(clean)
@@ -347,6 +358,7 @@ class SlackBridge:
             return True
         plan = plan_t(path=target)
         if plan.get("error"):
+            LOGGER.warning("recon request refused (%s): target=%r", plan["error"], target)
             self._post(channel, thread, f":x: {plan['error']}")
             return True
         self.pending_ioc[key] = {"kind": "recon", "user": user, "path": plan["path"],
