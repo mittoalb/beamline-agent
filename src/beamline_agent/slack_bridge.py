@@ -86,6 +86,8 @@ READ_ONLY_TOOLS = frozenset({
     "count_acquired_data", "view_reconstruction", "reconstruction_status",
     "plan_reconstruction", "reconstruction_job_status",
     "list_reconstruction_jobs",
+    # B-hutch vacuum gauge (webcam OCR)
+    "read_b_hutch_pressure",
 })
 
 SLACK_PROMPT = """
