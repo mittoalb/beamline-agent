@@ -88,6 +88,8 @@ READ_ONLY_TOOLS = frozenset({
     "list_reconstruction_jobs",
     # B-hutch vacuum gauge (webcam OCR)
     "read_b_hutch_pressure",
+    # disk space (fixed df on allow-listed paths/hosts)
+    "disk_usage",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
