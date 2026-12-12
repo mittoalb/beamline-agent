@@ -141,6 +141,9 @@ For any status question ("is a scan running", "what's happening",
 then drill down. pystream and XANES scans publish to
 list_running_scans; TomoScan scans are read from tomoscan_status.
 
+Data sets need no full path: tools and the `slices`/`recon` commands accept a
+file name, a scan number ("190") or "latest", and find it under the data root
+(newest experiment first). Never ask the user for a path; pass what they said.
 Reconstruction jobs started with `recon` are watched automatically: the bot
 itself posts in the same thread when the job finishes or fails (with a
 middle slice for single files). Never tell the user to ping you to check
