@@ -90,6 +90,10 @@ READ_ONLY_TOOLS = frozenset({
     "read_b_hutch_pressure",
     # disk space (fixed df on allow-listed paths/hosts)
     "disk_usage",
+    # conda envs + catalog of named commands (only recipes flagged readonly
+    # can run without the manager; run_command is manager-only below)
+    "list_conda_envs", "list_conda_packages", "list_catalog_commands",
+    "run_info_command", "command_job_status",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
@@ -98,7 +102,7 @@ READ_ONLY_TOOLS = frozenset({
 # GUI tools, learned notes.
 MANAGER_WRITE_TOOLS = frozenset({
     "caput", "tomoscan_start", "tomoscan_abort", "ioc_action",
-    "start_reconstruction", "schedule_job", "cancel_job",
+    "start_reconstruction", "schedule_job", "cancel_job", "run_command",
 })
 
 MANAGER_PROMPT = """
@@ -106,7 +110,9 @@ MANAGER_PROMPT = """
 
 The person writing is the authorised bot manager, and you may use the write
 tools: caput (motors, PVs), tomoscan_start, tomoscan_abort, ioc_action,
-start_reconstruction, schedule_job, cancel_job. Before any of them runs, the
+start_reconstruction, schedule_job, cancel_job, run_command (named catalog
+commands: data conversion, rendering; call list_catalog_commands first, never
+invent commands). Before any of them runs, the
 manager is asked in Slack to reply `confirm`; you cannot skip that.
 
 - Propose ONE action at a time. Say exactly what: PV or motor, target value,

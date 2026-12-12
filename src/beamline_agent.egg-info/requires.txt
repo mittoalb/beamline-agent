@@ -14,3 +14,6 @@ pytest-qt>=4
 [epics]
 pyepics>=3.5
 pvapy
+
+[slack]
+slack_bolt>=1.18
