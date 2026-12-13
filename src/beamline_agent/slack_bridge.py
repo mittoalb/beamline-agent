@@ -109,6 +109,7 @@ READ_ONLY_TOOLS = frozenset({
 MANAGER_WRITE_TOOLS = frozenset({
     "caput", "tomoscan_start", "tomoscan_abort", "ioc_action",
     "start_reconstruction", "schedule_job", "cancel_job", "run_command",
+    "run_qgmax",
 })
 
 MANAGER_PROMPT = """
@@ -116,7 +117,8 @@ MANAGER_PROMPT = """
 
 The person writing is the authorised bot manager, and you may use the write
 tools: caput (motors, PVs), tomoscan_start, tomoscan_abort, ioc_action,
-start_reconstruction, schedule_job, cancel_job, run_command (named catalog
+start_reconstruction, schedule_job, cancel_job, run_qgmax (one QGMax
+alignment cycle), run_command (named catalog
 commands: data conversion, rendering; call list_catalog_commands first, never
 invent commands). Before any of them runs, the
 manager is asked in Slack to reply `confirm`; you cannot skip that.
