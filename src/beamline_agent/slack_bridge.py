@@ -98,6 +98,8 @@ READ_ONLY_TOOLS = frozenset({
     "read_pixel_size",
     # Google Slides link of a data set (tomolog upload log)
     "find_slides_link",
+    # tomogui records: COR, settings, reconstruction state
+    "tomogui_info",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
@@ -265,6 +267,7 @@ class SlackBridge:
         self.history: dict[str, list] = {}     # thread key → messages
         self.history_proto: dict[str, str] = {}
         self.lock = threading.Lock()
+        self._watchers = 0   # reconstruction watcher threads alive (restart would drop them)
         self.pending_ioc: dict = {}   # (channel, thread) → pending IOC action
         self.pending_tool: dict = {}  # (channel, thread) → model write awaiting confirm
         self.auto_confirm_until = 0.0  # monotonic deadline; 0 = off (never persisted)
@@ -484,6 +487,8 @@ class SlackBridge:
     _IOC_CMD = re.compile(r"^(start|stop|restart)\s+(\S+)$", re.I)
     _RECON_CMD = re.compile(r"^recon(?:struct(?:ion)?)?\s+(\S+)$", re.I)
     _CONFIRM_S = 60
+    _RESTART_CMD = re.compile(
+        r"^(?:restart|reload|reboot)\s+(?:the\s+)?(?:bot|claudio|yourself)(\s+force)?$", re.I)
     _SLICES_CMD = re.compile(
         r"^(?:(?:show|open|browse|scroll|view)\s+)?(?:me\s+)?(?:the\s+)?"
         r"(?:slices|slider|slides?|browse|scroll)\s+(?:of\s+|for\s+|in\s+|through\s+)?"
@@ -506,6 +511,9 @@ class SlackBridge:
         m_ioc = self._IOC_CMD.match(clean)
         m_rec = self._RECON_CMD.match(clean)
         m_sl = self._SLICES_CMD.match(clean)
+        m_rs = self._RESTART_CMD.match(clean)
+        if m_rs:
+            return self._ask_restart(channel, thread, key, user, bool(m_rs.group(1)))
         if m_sl:
             self._slice_viewer_start(channel, thread, user, m_sl.group(1))
             return True
@@ -548,7 +556,47 @@ class SlackBridge:
             return True
         if pend["kind"] == "recon":
             return self._run_recon(channel, thread, user, pend)
+        if pend["kind"] == "restart":
+            return self._run_restart(channel, thread, user, pend)
         return self._run_ioc(channel, thread, user, pend)
+
+    # ── self-restart (bot manager only) ────────────────────────────
+
+    def _ask_restart(self, channel, thread, key, user, force):
+        if user not in self.cfg["bot_manager"]:
+            self._post(channel, thread,
+                       f"Only the bot manager can restart me. {self._managers_tag()} "
+                       f"{self._tag(user)}asked for a restart.".replace("  ", " "))
+            return True
+        busy = self._watchers
+        if busy and not force:
+            self._post(channel, thread,
+                       f"{self._tag(user)}:no_entry: {busy} reconstruction job(s) are being "
+                       "watched; a restart would lose their completion messages. "
+                       "Wait, or say `restart bot force`.")
+            return True
+        self.pending_ioc[key] = {"kind": "restart", "user": user,
+                                 "expires": time.monotonic() + self._CONFIRM_S}
+        if self._auto_active(user):
+            self._post(channel, thread, ":zap: auto-confirmed: restart the bot")
+            return self._run_restart(channel, thread, user, self.pending_ioc.pop(key))
+        self._post(channel, thread,
+                   f"{self._tag(user)}:warning: Restart the bot (reloads the installed code and "
+                   f"config)? Reply `confirm` within {self._CONFIRM_S} s, or `cancel`.")
+        return True
+
+    def _run_restart(self, channel, thread, user, pend):
+        LOGGER.warning("bot RESTART confirmed by %s", user)
+        self._post(channel, thread, ":arrows_counterclockwise: Restarting… back in a few seconds.")
+        os.environ["BOT_RESTART_NOTIFY"] = f"{channel}|{thread}|{user}"
+        for h in logging.getLogger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        time.sleep(1.0)
+        # Same pid, same log file and environment (proxy settings), new code.
+        os.execv(sys.executable, [sys.executable, "-m", "beamline_agent.slack_bridge"])
 
     def _ask_ioc(self, channel, thread, key, user, action, name):
         list_iocs = self._tool("list_iocs")
@@ -626,6 +674,13 @@ class SlackBridge:
 
     def _watch_recon(self, channel, thread, job, user=None):
         """Poll the job and report back when it ends (a few minutes to hours)."""
+        self._watchers += 1
+        try:
+            self._watch_recon_inner(channel, thread, job, user)
+        finally:
+            self._watchers -= 1
+
+    def _watch_recon_inner(self, channel, thread, job, user=None):
         status = self._tool("reconstruction_job_status")
         deadline = time.monotonic() + 6 * 3600
         unknown = 0
@@ -821,6 +876,14 @@ class SlackBridge:
         LOGGER.info("Slack bridge connected as %s (read-only, %d tools; IOC admins: %d, recon admins: %d, manager: %d)",
                     self.bot_user, len(READ_ONLY_TOOLS), len(self.cfg["ioc_admins"]),
                     len(self.cfg["recon_admins"]), len(self.cfg["bot_manager"]))
+        note = os.environ.pop("BOT_RESTART_NOTIFY", "")
+        if note.count("|") == 2:
+            ch, th, usr = note.split("|")
+            try:
+                self._post(ch, th, f"{self._tag(usr)}:white_check_mark: Back online "
+                                   f"({len(READ_ONLY_TOOLS)} read tools).")
+            except Exception as ex:
+                LOGGER.warning("restart notice failed: %s", ex)
         SocketModeHandler(self.app, self.cfg["app_token"],
                           proxy=self.cfg.get("slack_proxy")).start()
 
