@@ -268,6 +268,8 @@ class SlackBridge:
         self.history_proto: dict[str, str] = {}
         self.lock = threading.Lock()
         self._watchers = 0   # reconstruction watcher threads alive (restart would drop them)
+        self.model_choice = self._load_model_choice()  # chosen via `llm <name>`; None = settings default
+        self._models_cache = (0.0, [])
         self.pending_ioc: dict = {}   # (channel, thread) → pending IOC action
         self.pending_tool: dict = {}  # (channel, thread) → model write awaiting confirm
         self.auto_confirm_until = 0.0  # monotonic deadline; 0 = off (never persisted)
@@ -489,6 +491,8 @@ class SlackBridge:
     _CONFIRM_S = 60
     _RESTART_CMD = re.compile(
         r"^(?:restart|reload|reboot)\s+(?:the\s+)?(?:bot|claudio|yourself)(\s+force)?$", re.I)
+    _LLM_LIST = re.compile(r"^(?:llms?|models?|llm\s+list|models?\s+list)$", re.I)
+    _LLM_SET = re.compile(r"^(?:llm\s+|model\s+(?:use|set|switch)(?:\s+to)?\s+)(.+)$", re.I)
     _SLICES_CMD = re.compile(
         r"^(?:(?:show|open|browse|scroll|view)\s+)?(?:me\s+)?(?:the\s+)?"
         r"(?:slices|slider|slides?|browse|scroll)\s+(?:of\s+|for\s+|in\s+|through\s+)?"
@@ -512,6 +516,11 @@ class SlackBridge:
         m_rec = self._RECON_CMD.match(clean)
         m_sl = self._SLICES_CMD.match(clean)
         m_rs = self._RESTART_CMD.match(clean)
+        if self._LLM_LIST.match(clean):
+            return self._model_command(channel, thread, user, None)
+        m_llm = self._LLM_SET.match(clean)
+        if m_llm:
+            return self._model_command(channel, thread, user, m_llm.group(1).strip())
         if m_rs:
             return self._ask_restart(channel, thread, key, user, bool(m_rs.group(1)))
         if m_sl:
@@ -559,6 +568,108 @@ class SlackBridge:
         if pend["kind"] == "restart":
             return self._run_restart(channel, thread, user, pend)
         return self._run_ioc(channel, thread, user, pend)
+
+    # ── model selection (Argo gateway serves Claude, GPT and Gemini) ─
+
+    _MODEL_STATE = os.path.expanduser("~/.pystream/slack_bridge_state.json")
+
+    def _load_model_choice(self):
+        try:
+            with open(self._MODEL_STATE) as f:
+                return json.load(f).get("model") or None
+        except (OSError, ValueError):
+            return None
+
+    def _save_model_choice(self):
+        try:
+            with open(self._MODEL_STATE, "w") as f:
+                json.dump({"model": self.model_choice}, f)
+        except OSError as ex:
+            LOGGER.warning("could not save model choice: %s", ex)
+
+    def _available_models(self, cfg):
+        """[(id, provider)] from the gateway's /v1/models (cached 10 min)."""
+        ts, cached = self._models_cache
+        if cached and time.monotonic() - ts < 600:
+            return cached
+        import httpx
+        k = cfg["key"]
+        r = httpx.get(cfg["url"].rstrip("/") + "/v1/models", timeout=20,
+                      headers={"x-api-key": k, "Authorization": f"Bearer {k}",
+                               "anthropic-version": "2023-06-01"})
+        r.raise_for_status()
+        models = [(m["id"], m.get("owned_by", "")) for m in r.json().get("data", [])
+                  if "embedding" not in m["id"].lower()]
+        self._models_cache = (time.monotonic(), models)
+        return models
+
+    def _apply_model(self, cfg):
+        """Switch cfg to the model picked with `llm <name>` (Claude through the
+        Anthropic protocol, GPT / Gemini through the OpenAI one, same URL+key)."""
+        if not self.model_choice:
+            return
+        try:
+            provider = dict(self._available_models(cfg)).get(self.model_choice)
+        except Exception as ex:
+            LOGGER.warning("model list unavailable, using the default: %s", ex)
+            return
+        if provider is None:
+            return
+        cfg["model"] = self.model_choice
+        if provider == "anthropic":
+            cfg["protocol"] = "anthropic"
+        else:
+            cfg["protocol"] = "openai"
+            if not cfg["url"].rstrip("/").endswith("/v1"):
+                cfg["url"] = cfg["url"].rstrip("/") + "/v1"
+
+    def _model_command(self, channel, thread, user, arg):
+        from .chat import build_agent_config
+        cfg = build_agent_config()
+        if cfg is None:
+            self._post(channel, thread, "AI agent not configured.")
+            return True
+        try:
+            models = self._available_models(cfg)
+        except Exception as ex:
+            self._post(channel, thread, f":x: could not list models: {type(ex).__name__}: {ex}")
+            return True
+        cur = self.model_choice or f"{cfg['model']} (default)"
+        if arg is None or arg.lower() in ("list", "?"):
+            groups = {}
+            for mid, prov in models:
+                groups.setdefault(prov or "other", []).append(mid)
+            lines = [f"*Current model:* {cur}",
+                     "Switch (bot manager): `llm <name>`, back to default: `llm default`", ""]
+            lines += [f"*{p}*: " + ", ".join(v) for p, v in groups.items()]
+            self._post(channel, thread, "\n".join(lines))
+            return True
+        if user not in self.cfg["bot_manager"]:
+            self._post(channel, thread, f"Only the bot manager can switch models. "
+                       f"{self._managers_tag()} {self._tag(user)}asked for `{arg}`.".replace("  ", " "))
+            return True
+        if arg.lower() in ("default", "reset"):
+            self.model_choice = None
+            self._save_model_choice()
+            self._post(channel, thread, f":white_check_mark: Back to the default model: *{cfg['model']}*.")
+            return True
+        norm = lambda t: re.sub(r"[^a-z0-9.]", "", t.lower())
+        want = norm(arg)
+        exact = [m for m, _p in models if norm(m) == want]
+        part = exact or [m for m, _p in models if want and want in norm(m)]
+        if len(part) != 1:
+            self._post(channel, thread,
+                       (f"`{arg}` matches several models: " + ", ".join(part[:12]) if part
+                        else f"No model called `{arg}`. Send `llm` to see the list."))
+            return True
+        self.model_choice = part[0]
+        self._save_model_choice()
+        LOGGER.warning("model switched to %s by %s", part[0], user)
+        self._post(channel, thread,
+                   f":white_check_mark: Now answering with *{part[0]}* "
+                   f"({dict(models)[part[0]]}). Tool use is verified for Claude; "
+                   "if answers get worse, `llm default` goes back.")
+        return True
 
     # ── self-restart (bot manager only) ────────────────────────────
 
@@ -793,6 +904,7 @@ class SlackBridge:
             self._post(channel, thread, "AI agent not configured (model / URL "
                        "missing in ~/.pystream/agent_settings.json).")
             return
+        self._apply_model(cfg)
         manager = bool(user) and user in self.cfg["bot_manager"]
         tool_ctx = _read_only_tool_ctx(
             cfg["tool_ctx"], MANAGER_WRITE_TOOLS if manager else frozenset())
