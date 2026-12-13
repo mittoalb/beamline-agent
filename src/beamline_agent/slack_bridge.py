@@ -100,6 +100,8 @@ READ_ONLY_TOOLS = frozenset({
     "find_slides_link",
     # tomogui records: COR, settings, reconstruction state
     "tomogui_info",
+    # whole-experiment reconstruction: planning and progress (read-only)
+    "plan_experiment_reconstruction", "experiment_progress",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
@@ -109,7 +111,7 @@ READ_ONLY_TOOLS = frozenset({
 MANAGER_WRITE_TOOLS = frozenset({
     "caput", "tomoscan_start", "tomoscan_abort", "ioc_action",
     "start_reconstruction", "schedule_job", "cancel_job", "run_command",
-    "run_qgmax",
+    "run_qgmax", "start_experiment_reconstruction", "set_rotation_center",
 })
 
 MANAGER_PROMPT = """
@@ -117,7 +119,7 @@ MANAGER_PROMPT = """
 
 The person writing is the authorised bot manager, and you may use the write
 tools: caput (motors, PVs), tomoscan_start, tomoscan_abort, ioc_action,
-start_reconstruction, schedule_job, cancel_job, run_qgmax (one QGMax
+start_reconstruction, schedule_job, cancel_job, start_experiment_reconstruction (whole experiment: always plan first), set_rotation_center, run_qgmax (one QGMax
 alignment cycle), run_command (named catalog
 commands: data conversion, rendering; call list_catalog_commands first, never
 invent commands). Before any of them runs, the
@@ -778,12 +780,25 @@ class SlackBridge:
         if not res.get("success"):
             self._post(channel, thread, f"{self._tag(user)}:x: Could not start: {res.get('error', res)}")
             return True
-        self._post(channel, thread,
-                   f":rocket: Started job `{res['job_id']}` ({res['kind']}) on "
-                   f"*{res['host']}* GPU {res['gpu']}. I'll post here when it finishes.")
-        threading.Thread(target=self._watch_recon, args=(channel, thread, res, user),
-                         daemon=True).start()
+        self._announce_jobs(channel, thread, user, res)
         return True
+
+    def _announce_jobs(self, channel, thread, user, res):
+        """Say what started and watch every job (one per GPU for an experiment)."""
+        jobs = res.get("jobs") or [res]
+        if len(jobs) > 1 or res.get("n_files"):
+            lines = [f"• `{j['job_id']}` on *{j['host']}* GPU {j['gpu']}"
+                     + (f" ({j['n_files']} files)" if j.get("n_files") else "") for j in jobs]
+            self._post(channel, thread, ":rocket: Started " + str(len(jobs)) + " job(s) for "
+                       f"{res.get('n_files', '?')} file(s):\n" + "\n".join(lines)
+                       + "\nI'll post here as each one finishes.")
+        else:
+            self._post(channel, thread,
+                       f":rocket: Started job `{res['job_id']}` ({res['kind']}) on "
+                       f"*{res['host']}* GPU {res['gpu']}. I'll post here when it finishes.")
+        for j in jobs:
+            threading.Thread(target=self._watch_recon, args=(channel, thread, j, user),
+                             daemon=True).start()
 
     def _watch_recon(self, channel, thread, job, user=None):
         """Poll the job and report back when it ends (a few minutes to hours)."""
@@ -832,6 +847,15 @@ class SlackBridge:
             self._post(channel, thread,
                        f"{self._tag(user)}:x: Reconstruction `{job['job_id']}` {state} after {mins} min "
                        f"(host {job['host']}).\n```{tail}```")
+        if job.get("experiment"):
+            try:
+                pr = self._tool("experiment_progress")(experiment=job["experiment"])
+                if not pr.get("error"):
+                    self._post(channel, thread,
+                               f":bar_chart: {os.path.basename(pr['experiment'])}: "
+                               f"{pr['n_done']}/{pr['n_files']} reconstructed ({pr['percent']}%).")
+            except Exception:
+                pass
 
     _AUTO_CMD = re.compile(
         r"^auto[- ]?confirm\s+(on|off|status)(?:\s+(\d+)\s*(?:min|m)?)?$", re.I)
@@ -942,6 +966,12 @@ class SlackBridge:
                         pass
             elif isinstance(result, dict) and result.get("image_base64"):
                 images.append((name, result["image_base64"]))
+            if (name in ("start_experiment_reconstruction", "start_reconstruction")
+                    and isinstance(result, dict) and result.get("success")):
+                # model-started jobs are watched too (completion posts in this thread)
+                for j in (result.get("jobs") or [result]):
+                    threading.Thread(target=self._watch_recon, daemon=True,
+                                     args=(channel, thread, j, user)).start()
 
         WORKER_CTX.emit_tool = emit_tool
         WORKER_CTX.confirm = lambda *_a: False   # sub-agents never get write access
