@@ -102,6 +102,8 @@ READ_ONLY_TOOLS = frozenset({
     "tomogui_info",
     # whole-experiment reconstruction: planning and progress (read-only)
     "plan_experiment_reconstruction", "experiment_progress",
+    # APS Data Management via dmagic: proposal, users, ESAFs, DM experiments, DAQs
+    "dm_query",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
@@ -112,6 +114,7 @@ MANAGER_WRITE_TOOLS = frozenset({
     "caput", "tomoscan_start", "tomoscan_abort", "ioc_action",
     "start_reconstruction", "schedule_job", "cancel_job", "run_command",
     "run_qgmax", "start_experiment_reconstruction", "set_rotation_center",
+    "dm_manage",
 })
 
 MANAGER_PROMPT = """
