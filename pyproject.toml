@@ -50,9 +50,10 @@ slack = [
 local = [
     "ollama>=0.4",
 ]
-# Everything optional: pip install .[full]
+# Standard + local model: pip install .[full]
+# (EPICS comes with the beamline machines; Slack only where the bot runs.)
 full = [
-    "beamline-agent[epics,slack,local]",
+    "beamline-agent[local]",
 ]
 dev = [
     "pytest>=7",

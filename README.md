@@ -33,7 +33,7 @@ Qt app via the `HostContext` protocol.
 
 ```bash
 pip install .            # standard
-pip install .[full]      # standard + EPICS + Slack bot + local model
+pip install .[full]      # standard + local model
 ```
 
 | Extra | Adds | Enables |
@@ -41,7 +41,7 @@ pip install .[full]      # standard + EPICS + Slack bot + local model
 | `epics` | pyepics, pvapy | beamline-provided caget/caput and PVA detector tools |
 | `slack` | slack_bolt | `beamline-agent-slack`, the Slack status bot |
 | `local` | ollama | `ask_local_model` helper, `gemma` / `local-chat` commands |
-| `full` | all of the above | everything |
+| `full` | ollama | standard + local model (same as `local`) |
 | `dev` | pytest, pytest-qt | tests |
 
 Every optional feature is used only if it is installed **and** what it
