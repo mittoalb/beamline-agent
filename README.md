@@ -32,13 +32,12 @@ Qt app via the `HostContext` protocol.
 ## Install
 
 ```bash
-pip install .            # standard
+pip install .            # standard (includes the EPICS packages the tools need)
 pip install .[full]      # standard + local model
 ```
 
 | Extra | Adds | Enables |
 |---|---|---|
-| `epics` | pyepics, pvapy | beamline-provided caget/caput and PVA detector tools |
 | `slack` | slack_bolt | `beamline-agent-slack`, the Slack status bot |
 | `local` | ollama | `ask_local_model` helper, `gemma` / `local-chat` commands |
 | `full` | ollama | standard + local model (same as `local`) |

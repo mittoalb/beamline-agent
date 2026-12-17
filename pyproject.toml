@@ -35,13 +35,11 @@ dependencies = [
     "openai>=1.0",           # optional protocol
     "h5py>=3.0",             # HDF5 viewer + task recorder
     "tifffile>=2023.0",      # image viewer + task recorder frames
+    "pyepics>=3.5",          # beamline caget/caput tools
+    "pvapy",                 # PVA detector streams
 ]
 
 [project.optional-dependencies]
-epics = [
-    "pyepics>=3.5",          # for beamline-provided caget/caput tools
-    "pvapy",                 # for PVA detector streams
-]
 slack = [
     "slack_bolt>=1.18",      # read-only Slack status bot (slack_bridge)
 ]
@@ -51,7 +49,7 @@ local = [
     "ollama>=0.4",
 ]
 # Standard + local model: pip install .[full]
-# (EPICS comes with the beamline machines; Slack only where the bot runs.)
+# (EPICS packages are in the standard install; Slack is separate, for the bot host.)
 full = [
     "beamline-agent[local]",
 ]
