@@ -709,6 +709,23 @@ CORE_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+# Optional core tools: offered only when what they need is there.
+from .local_model import TOOL as _LOCAL_MODEL_TOOL  # noqa: E402
+CORE_TOOLS.append(_LOCAL_MODEL_TOOL)
+
+
+def _available(t: dict) -> bool:
+    """Tools may carry an "available" callable (e.g. ask_local_model: only
+    when a local model is reachable); absent ones are not offered."""
+    check = t.get("available")
+    if check is None:
+        return True
+    try:
+        return bool(check())
+    except Exception:
+        return False
+
+
 def _core_get_tool(name: str) -> Callable | None:
     for t in CORE_TOOLS:
         if t["name"] == name:
@@ -761,21 +778,26 @@ tools contributed by the active beamline. Rules that hold regardless:
 def core_tool_context() -> dict:
     """Standard tool_ctx shape for core tools. `pystream/agent.py`
     merges this dict with the active beamline's `provide_agent_context()`
-    at Send time so both catalogs are exposed to the model."""
+    at Send time so both catalogs are exposed to the model. Optional tools
+    that are not available right now are left out, together with their
+    "prompt" text."""
+    tools = [t for t in CORE_TOOLS if _available(t)]
+    extra = [t["prompt"].strip() for t in tools if t.get("prompt")]
     return {
         "tool_specs_anthropic": [
             {"name": t["name"], "description": t["description"],
              "input_schema": t["schema"]}
-            for t in CORE_TOOLS
+            for t in tools
         ],
         "tool_specs_openai": [
             {"type": "function", "function": {
                 "name": t["name"], "description": t["description"],
                 "parameters": t["schema"]}}
-            for t in CORE_TOOLS
+            for t in tools
         ],
         "get_tool": _core_get_tool,
-        "write_tools": set(),   # both core tools are read-only
+        "write_tools": set(),   # core tools are read-only
         "is_destructive": lambda _cmd: False,
-        "system_prompt_addendum": CORE_SYSTEM_PROMPT_ADDENDUM,
+        "system_prompt_addendum": CORE_SYSTEM_PROMPT_ADDENDUM
+                                  + ("\n" + "\n\n".join(extra) + "\n" if extra else ""),
     }

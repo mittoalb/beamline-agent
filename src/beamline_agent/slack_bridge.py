@@ -104,6 +104,8 @@ READ_ONLY_TOOLS = frozenset({
     "plan_experiment_reconstruction", "experiment_progress",
     # APS Data Management via dmagic: proposal, users, ESAFs, DM experiments, DAQs
     "dm_query",
+    # local gemma3 helper: digests logs/text to save cloud tokens (paths limited)
+    "ask_local_model",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager
