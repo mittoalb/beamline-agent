@@ -710,8 +710,12 @@ CORE_TOOLS: list[dict[str, Any]] = [
 
 
 # Optional core tools: offered only when what they need is there.
-from .local_model import TOOL as _LOCAL_MODEL_TOOL  # noqa: E402
-CORE_TOOLS.append(_LOCAL_MODEL_TOOL)
+# Local-model helper: only with `pip install .[full]` (the `ollama` package),
+# and then only while a model is reachable (see local/helper.py).
+from .local import INSTALLED as _LOCAL_INSTALLED  # noqa: E402
+if _LOCAL_INSTALLED:
+    from .local.helper import TOOL as _LOCAL_MODEL_TOOL
+    CORE_TOOLS.append(_LOCAL_MODEL_TOOL)
 
 
 def _available(t: dict) -> bool:

@@ -24,20 +24,30 @@ Qt app via the `HostContext` protocol.
   package's git checkout so notes propagate on `git pull`.
 - **Instruction docs** (`context_docs/*.md`) ship inside the package
   and auto-deploy to `~/.pystream/docs/` on first launch.
+- **Local model helper** *(optional, `[full]`)* — `ask_local_model`
+  hands simple reading jobs (long logs, text) to a local Ollama model to
+  save cloud tokens, plus the `gemma` / `local-chat` console chat. See
+  [Local model](#local-model-optional).
 
 ## Install
 
 ```bash
-pip install beamline-agent
+pip install .            # standard
+pip install .[full]      # standard + EPICS + Slack bot + local model
 ```
 
-Or from source:
+| Extra | Adds | Enables |
+|---|---|---|
+| `epics` | pyepics, pvapy | beamline-provided caget/caput and PVA detector tools |
+| `slack` | slack_bolt | `beamline-agent-slack`, the Slack status bot |
+| `local` | ollama | `ask_local_model` helper, `gemma` / `local-chat` commands |
+| `full` | all of the above | everything |
+| `dev` | pytest, pytest-qt | tests |
 
-```bash
-git clone <this-repo>
-cd beamline-agent
-pip install -e .
-```
+Every optional feature is used only if it is installed **and** what it
+needs is actually there (e.g. a reachable model); otherwise it simply does
+not appear and the agent works as before. Use `pip install -e .` for a
+development checkout.
 
 ## Use from pystream (the current primary host)
 
@@ -114,3 +124,51 @@ python -c "import beamline_agent, os; print(os.path.join(os.path.dirname(beamlin
 Then edit `~/.pystream/agent_packages.json` to keep only the packages
 you have installed. Restart pystream — the new set of tools + procedures
 is discovered on next chat.
+
+## Local model (optional)
+
+Install with `pip install .[full]` (or `.[local]`). A local model then
+works **for** the agent: the agent passes it file paths or text and a
+precise question ("list the ERROR lines and the final status") and gets
+back only the short answer, so those files never go to the cloud model.
+The agent keeps all judgement and decisions. Small local models such as
+gemma3 cannot call tools, so they are never the agent itself — to run the
+agent entirely on a local model see
+[context_docs/local_models.md](src/beamline_agent/context_docs/local_models.md).
+
+**Where the model is**
+
+- An Ollama server on the same machine is found automatically.
+- A model on another machine (typically the GPU host) is configured in
+  `~/.pystream/local_model.json`:
+
+  ```json
+  {"host": "gpuhost", "port": 11434, "model": "gemma3:27b",
+   "dir": "/path/to/ollama",
+   "read_roots": ["/data", "~/logs"]}
+  ```
+
+  Other machines reach it through an ssh tunnel (localhost:port+1 →
+  host:port) opened on demand; key-based ssh to the host is required.
+  If the server is down and `dir` holds an `ollama_ctl.sh`, it is started
+  with `ollama_ctl.sh start`. `"enabled": false` turns the feature off.
+
+**Safety**: the helper reads only files under `read_roots` (default
+`~/logs`, `~/.pystream`), text only, and refuses anything that looks like
+a credential — it is also offered over Slack, where `read_file` is not.
+If the model stops answering, the tool is hidden for 5 minutes and the
+agent does the work itself.
+
+**Console chat**
+
+```bash
+gemma                               # interactive; /bye or Ctrl-D quits
+gemma "question"                    # one answer
+cat run.log | gemma "list the errors"
+gemma -m llama3.1:8b                # another installed model
+```
+
+In the chat: `/clear` forgets the conversation, `/models` lists models,
+`/model NAME` switches, Ctrl-C stops an answer. `local-chat` is the same
+command under a model-neutral name.
+

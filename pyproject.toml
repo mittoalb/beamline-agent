@@ -45,6 +45,15 @@ epics = [
 slack = [
     "slack_bolt>=1.18",      # read-only Slack status bot (slack_bridge)
 ]
+# Local model (Ollama) as a token-saving helper for the agent
+# (ask_local_model) and the `gemma` / `local-chat` console chat.
+local = [
+    "ollama>=0.4",
+]
+# Everything optional: pip install .[full]
+full = [
+    "beamline-agent[epics,slack,local]",
+]
 dev = [
     "pytest>=7",
     "pytest-qt>=4",
@@ -52,6 +61,8 @@ dev = [
 
 [project.scripts]
 beamline-agent-slack = "beamline_agent.slack_bridge:main"
+local-chat = "beamline_agent.local.chat:main"     # needs [local] / [full]
+gemma = "beamline_agent.local.chat:main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

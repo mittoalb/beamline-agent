@@ -55,6 +55,27 @@ All of these speak the OpenAI Chat Completions protocol. Röntgen's
 "Backend = Local — OpenAI-compatible" preset is just PROTOCOL_OPENAI
 with a friendlier URL placeholder and an optional API-key field.
 
+## Local model as a helper (`ask_local_model`)
+
+A second, independent way to use a local model: the agent stays on the
+cloud model and hands **simple reading jobs** to the local one through the
+`ask_local_model` tool (summarise a log, pull out ERROR lines, numbers,
+status). The files are read locally and only the short answer comes
+back, which saves cloud tokens. This works even with models that cannot
+call tools (e.g. gemma3).
+
+- Present only when beamline-agent is installed with `[full]` (or
+  `[local]`) **and** a model is reachable: an Ollama on this machine, or
+  the host in `~/.pystream/local_model.json`. Otherwise the tool does not
+  exist.
+- Use it for extraction and summaries; keep judgement and decisions for
+  yourself and spot-check numbers it returns before acting on them.
+- It reads only files under the configured `read_roots` and refuses
+  credential files. If it errors, do the task yourself (it is hidden
+  for 5 min after a failure).
+- Users can chat with the same model in a terminal with `gemma` (or
+  `local-chat`).
+
 ## When to use local vs. cloud
 
 - **Cloud (Anthropic / OpenAI gateway)** — best model quality,
@@ -98,8 +119,8 @@ with a friendlier URL placeholder and an optional API-key field.
 
 ## Not in scope
 
-- Auto-discovery of running local servers on startup (`nc` to
-  common ports). Skipped for now; add if it becomes routine.
+- Auto-discovery of local servers for the *main* backend. (The
+  `ask_local_model` helper does detect an Ollama on this machine.)
 - GPU-utilisation monitoring (nvidia-smi, DCGM). Not this doc's
   job — the beamline has separate infra for that.
 - A bespoke `PROTOCOL_LOCAL` — every practical local runner is
