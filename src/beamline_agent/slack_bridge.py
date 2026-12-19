@@ -106,6 +106,8 @@ READ_ONLY_TOOLS = frozenset({
     "dm_query",
     # local gemma3 helper: digests logs/text to save cloud tokens (paths limited)
     "ask_local_model",
+    # computer status (lamn): online, CPU/memory/GPU load, disk space
+    "machine_status",
 })
 
 # Extra tools for the bot manager only. Every call is held until the manager

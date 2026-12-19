@@ -716,6 +716,11 @@ from .local import INSTALLED as _LOCAL_INSTALLED  # noqa: E402
 if _LOCAL_INSTALLED:
     from .local.helper import TOOL as _LOCAL_MODEL_TOOL
     CORE_TOOLS.append(_LOCAL_MODEL_TOOL)
+# Machine status from lamn (LAN monitoring): only where the `lamn` package
+# is installed, and then only while its server answers.
+from .machine_status import INSTALLED as _LAMN_INSTALLED, TOOL as _MACHINE_STATUS_TOOL  # noqa: E402
+if _LAMN_INSTALLED:
+    CORE_TOOLS.append(_MACHINE_STATUS_TOOL)
 
 
 def _available(t: dict) -> bool:

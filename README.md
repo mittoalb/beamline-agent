@@ -24,6 +24,10 @@ Qt app via the `HostContext` protocol.
   package's git checkout so notes propagate on `git pull`.
 - **Instruction docs** (`context_docs/*.md`) ship inside the package
   and auto-deploy to `~/.pystream/docs/` on first launch.
+- **Machine status** *(optional, needs [lamn](https://github.com/mittoalb/lamn))*
+  — `machine_status`: online/offline, CPU / memory / GPU load and disk
+  space of the beamline and analysis computers. See
+  [Machine status](#machine-status-optional).
 - **Local model helper** *(optional, `[full]`)* — `ask_local_model`
   hands simple reading jobs (long logs, text) to a local Ollama model to
   save cloud tokens, plus the `gemma` / `local-chat` console chat. See
@@ -170,4 +174,17 @@ gemma -m llama3.1:8b                # another installed model
 In the chat: `/clear` forgets the conversation, `/models` lists models,
 `/model NAME` switches, Ctrl-C stops an answer. `local-chat` is the same
 command under a model-neutral name.
+
+## Machine status (optional)
+
+When the [lamn](https://github.com/mittoalb/lamn) package is installed
+(`pip install .` in its checkout) and a lamn server is reachable, the agent
+gets a read-only `machine_status` tool: every monitored computer with
+online/offline state, CPU %, memory %, GPU model and load, and disk space per
+mount, plus an "attention" list (offline machines, disks at 90% or more).
+`machine_status(host="tomo3")` gives one machine in detail.
+
+The server address comes from lamn: `server_url` in `~/.lamn_config.json`
+or `$LAMN_URL` (default `http://127.0.0.1:8000`). Without lamn, or while its
+server is down, the tool is not offered.
 
